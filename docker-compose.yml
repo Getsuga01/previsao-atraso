@@ -1,0 +1,138 @@
+version: "3.8"
+
+services:
+  # PostgreSQL for feature store
+  postgres:
+    image: postgres:16-alpine
+    container_name: previsao-atraso-postgres
+    environment:
+      POSTGRES_DB: feature_store
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./sql/init_feature_store.sql:/docker-entrypoint-initdb.d/init_feature_store.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - previsao-network
+
+  # MinIO for MLflow artifacts
+  minio:
+    image: minio/minio:latest
+    container_name: previsao-atraso-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+    networks:
+      - previsao-network
+
+  # MLflow tracking server
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v2.10.0
+    container_name: previsao-atraso-mlflow
+    command: >
+      mlflow server
+      --host 0.0.0.0
+      --port 5000
+      --backend-store-uri postgresql://postgres:postgres@postgres:5432/mlflow
+      --default-artifact-root s3://mlflow-artifacts
+      --artifacts-destination s3://mlflow-artifacts
+    environment:
+      MLFLOW_S3_ENDPOINT_URL: http://minio:9000
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+      AWS_DEFAULT_REGION: us-east-1
+    ports:
+      - "5000:5000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    volumes:
+      - mlflow_data:/mlflow
+    networks:
+      - previsao-network
+
+  # Prefect for scheduling
+  prefect:
+    image: prefecthq/prefect:3-python3.11
+    container_name: previsao-atraso-prefect
+    command: prefect server start --host 0.0.0.0 --port 4200
+    environment:
+      PREFECT_API_URL: http://localhost:4200/api
+      PREFECT_SERVER_DATABASE_CONNECTION_URL: postgresql://postgres:postgres@postgres:5432/prefect
+    ports:
+      - "4200:4200"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - prefect_data:/root/.prefect
+    networks:
+      - previsao-network
+
+  # Main application
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: previsao-atraso-app
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MLFLOW_S3_ENDPOINT_URL: http://minio:9000
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+      FEATURE_STORE_HOST: postgres
+      FEATURE_STORE_PORT: 5432
+      FEATURE_STORE_DB: feature_store
+      FEATURE_STORE_USER: postgres
+      FEATURE_STORE_PASSWORD: postgres
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      PREFECT_API_URL: http://prefect:4200/api
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mlflow:
+        condition: service_started
+      minio:
+        condition: service_healthy
+      prefect:
+        condition: service_started
+    volumes:
+      - ./src:/app/src
+      - ./data:/app/data
+      - ./scripts:/app/scripts
+    networks:
+      - previsao-network
+
+volumes:
+  postgres_data:
+  minio_data:
+  mlflow_data:
+  prefect_data:
+
+networks:
+  previsao-network:
+    driver: bridge
